@@ -1,0 +1,8 @@
+name: astrbot_plugin_wexin_oc_hub
+display_name: Weixin OpenClaw Hub
+desc: Multi-account and multi-session Weixin OpenClaw platform adapter for AstrBot.
+version: v1.0.0
+author: lzyqwr
+repo: ""
+support_platforms:
+  - weixin_oc_hub
