@@ -52,39 +52,49 @@ weixin_oc_hub
   auto_qr_rotate: true
   max_accounts: 10
   account_key_prefix: wx
-  qr_server_enabled: true
-  qr_server_host: 0.0.0.0
+  qr_server_enabled: false
+  qr_server_host: 127.0.0.1
   qr_server_port: 6196
+  qr_server_token: ""
   accounts: []
 ```
 
-`accounts[]` 默认是空的。它不是给用户手动填写多个账号槽位用的，而是插件自动维护的已注册连接列表。
+`accounts` 默认是空的 JSON 文本：`[]`。它不是给用户手动填写多个账号槽位用的，而是插件自动维护的已注册连接列表。
 
 ## 使用流程
 
 1. 在 AstrBot 中启用 `weixin_oc_hub` 平台。
-2. 打开二维码页面，默认地址为 `http://localhost:6196`。
+2. 在任意会话发送 `/wx` 获取当前登录二维码。
 3. 使用微信扫码。
 4. 扫码成功后，当前连接会注册为 `wx_001`。
 5. 插件会自动创建下一个 pending 登录位，例如 `wx_002`。
-6. 继续扫码即可继续注册新的 OpenClaw 会话。
+6. 继续发送 `/wx` 并扫码即可继续注册新的 OpenClaw 会话。
 
 达到 `max_accounts` 后，插件不会再创建新的 pending 二维码。
 
 ## 二维码页面
 
-插件会启动一个轻量 HTTP 服务展示当前 pending 二维码：
+插件可以启动一个轻量 HTTP 服务展示当前 pending 二维码。出于安全考虑，Web 页面默认关闭，监听地址默认只绑定本机：
 
 ```text
-http://localhost:6196
+http://127.0.0.1:6196
 ```
 
 可用配置：
 
 ```yaml
-qr_server_enabled: true
-qr_server_host: 0.0.0.0
+qr_server_enabled: false
+qr_server_host: 127.0.0.1
 qr_server_port: 6196
+qr_server_token: your-secret-token
+```
+
+设置 `qr_server_token` 后，访问页面或接口需要携带 token：
+
+```text
+GET /?token=your-secret-token
+Authorization: Bearer your-secret-token
+X-Weixin-OC-Hub-Token: your-secret-token
 ```
 
 接口：
@@ -96,6 +106,12 @@ GET /api/status   Hub 状态 JSON
 ```
 
 二维码不再以 ASCII 形式刷到日志里。日志只会提示二维码页面地址，避免长时间运行时日志被刷新内容淹没。
+
+## `/wx` 指令
+
+发送 `/wx` 会把当前 pending 登录二维码发送到当前会话。二维码临时图片文件会在 20 秒后清理。
+
+如果 AstrBot 当前消息平台后续提供发送消息撤回能力，可以在此指令上接入真正撤回；当前 OpenClaw 发送链路没有暴露可用于撤回的已发送消息 ID。
 
 ## 会话格式
 
@@ -144,7 +160,7 @@ pending_login.qrcode_img_content
 
 插件重启后：
 
-- `accounts[]` 中已注册的连接会自动恢复并启动。
+- `accounts` 中已注册的连接会自动恢复并启动。
 - 如果未达到 `max_accounts`，插件会自动创建一个新的 pending 二维码。
 - 如果已经达到 `max_accounts`，不会继续创建 pending 登录位。
 
@@ -159,10 +175,10 @@ accounts:
 
 插件会把它当作一个已注册连接尝试加载，不会直接崩溃。
 
-但新版本不再推荐手动维护 `accounts[]`。普通用户只需要保留：
+但新版本不再推荐手动维护 `accounts` 的数组内容。普通用户只需要保留：
 
 ```yaml
-accounts: []
+accounts: "[]"
 ```
 
 后续连接由扫码自动注册。

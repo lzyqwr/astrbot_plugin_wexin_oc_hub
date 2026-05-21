@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -52,11 +54,96 @@ def _default_config() -> dict[str, Any]:
         "auto_qr_rotate": True,
         "max_accounts": 10,
         "account_key_prefix": "wx",
-        "qr_server_enabled": True,
-        "qr_server_host": "0.0.0.0",
+        "qr_server_enabled": False,
+        "qr_server_host": "127.0.0.1",
         "qr_server_port": 6196,
-        "accounts": [],
+        "qr_server_token": "",
+        "accounts": "[]",
     }
+
+
+def _config_metadata() -> dict[str, Any]:
+    hub_only = {"type": "weixin_oc_hub"}
+    return {
+        "base_url": {
+            "description": "OpenClaw API 地址",
+            "hint": "默认值通常无需修改。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "bot_type": {
+            "description": "OpenClaw Bot 类型",
+            "hint": "默认个人微信类型为 3。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "cdn_base_url": {
+            "description": "OpenClaw CDN 地址",
+            "hint": "用于媒体上传和下载。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "auto_register": {
+            "description": "自动创建等待扫码位",
+            "hint": "启用后，未达到上限时会自动展示下一个二维码。",
+            "type": "bool",
+            "condition": hub_only,
+        },
+        "auto_qr_rotate": {
+            "description": "扫码成功后自动切换二维码",
+            "hint": "启用后，一个连接注册成功会自动创建下一个等待扫码位。",
+            "type": "bool",
+            "condition": hub_only,
+        },
+        "max_accounts": {
+            "description": "最大注册连接数",
+            "hint": "达到上限后不会继续创建 pending 二维码。",
+            "type": "int",
+            "condition": hub_only,
+        },
+        "account_key_prefix": {
+            "description": "自动生成 key 前缀",
+            "hint": "例如 wx 会生成 wx_001、wx_002。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "qr_server_enabled": {
+            "description": "启用二维码页面",
+            "hint": "默认关闭。启用后通过独立 HTTP 端口展示当前 pending 二维码。",
+            "type": "bool",
+            "condition": hub_only,
+        },
+        "qr_server_host": {
+            "description": "二维码页面监听地址",
+            "hint": "默认只监听 127.0.0.1；对外暴露前请设置 token 并确认网络安全。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "qr_server_port": {
+            "description": "二维码页面端口",
+            "hint": "默认 6196。",
+            "type": "int",
+            "condition": hub_only,
+        },
+        "qr_server_token": {
+            "description": "二维码页面访问 Token",
+            "hint": "填写后访问 /、/qrcode.png、/api/status 时需要通过 ?token=、Authorization: Bearer 或 X-Weixin-OC-Hub-Token 提供。",
+            "type": "string",
+            "condition": hub_only,
+        },
+        "accounts": {
+            "description": "已注册连接状态(JSON)",
+            "hint": "插件自动维护的 JSON 文本，普通用户通常不需要手动编辑。",
+            "type": "text",
+            "editor_mode": True,
+            "editor_language": "json",
+            "condition": hub_only,
+        },
+    }
+
+
+def _dump_accounts_json(accounts: list[Any]) -> str:
+    return json.dumps(accounts, ensure_ascii=False, indent=2)
 
 
 @register_platform_adapter(
@@ -66,6 +153,7 @@ def _default_config() -> dict[str, Any]:
     adapter_display_name="个人微信 OpenClaw Hub",
     logo_path="logo.png",
     support_streaming_message=False,
+    config_metadata=_config_metadata(),
 )
 class WeixinOCHubAdapter(Platform):
     def __init__(
@@ -129,11 +217,11 @@ class WeixinOCHubAdapter(Platform):
 
     @property
     def _qr_server_enabled(self) -> bool:
-        return bool(self.config.get("qr_server_enabled", True))
+        return bool(self.config.get("qr_server_enabled", False))
 
     @property
     def _qr_server_host(self) -> str:
-        return str(self.config.get("qr_server_host") or "0.0.0.0").strip()
+        return str(self.config.get("qr_server_host") or "127.0.0.1").strip()
 
     @property
     def _qr_server_port(self) -> int:
@@ -143,11 +231,46 @@ class WeixinOCHubAdapter(Platform):
             value = 6196
         return max(1, min(value, 65535))
 
-    def _load_registered_account_configs(self) -> list[HubAccountConfig]:
-        raw_accounts = self.config.get("accounts", [])
-        if not isinstance(raw_accounts, list):
-            raise ValueError("weixin_oc_hub accounts must be a list")
+    @property
+    def _qr_server_token(self) -> str:
+        return str(self.config.get("qr_server_token") or "").strip()
 
+    def _get_raw_accounts(self) -> list[Any]:
+        raw_accounts = self.config.get("accounts", [])
+        if isinstance(raw_accounts, str):
+            stripped = raw_accounts.strip()
+            if not stripped:
+                return []
+            if "[object Object]" in stripped:
+                logger.warning(
+                    "weixin_oc_hub(%s): accounts was saved as %r by the UI; "
+                    "ignore it and continue with an empty registered list.",
+                    self.meta().id,
+                    stripped,
+                )
+                return []
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                logger.warning(
+                    "weixin_oc_hub(%s): accounts JSON parse failed: %s",
+                    self.meta().id,
+                    exc,
+                )
+                return []
+            raw_accounts = parsed
+
+        if not isinstance(raw_accounts, list):
+            logger.warning(
+                "weixin_oc_hub(%s): accounts must be a list, got %s",
+                self.meta().id,
+                type(raw_accounts).__name__,
+            )
+            return []
+        return raw_accounts
+
+    def _load_registered_account_configs(self) -> list[HubAccountConfig]:
+        raw_accounts = self._get_raw_accounts()
         default_bot_type = str(self.config.get("bot_type") or "3")
         default_base_url = str(self.config.get("base_url") or DEFAULT_BASE_URL)
         accounts: list[HubAccountConfig] = []
@@ -180,8 +303,11 @@ class WeixinOCHubAdapter(Platform):
                 seen_account_ids.add(account.account_id)
             accounts.append(account)
 
-        # accounts[] is runtime state for registered connections only.
-        self.config["accounts"] = [account.to_mapping() for account in accounts]
+        # accounts is kept as JSON text so the generic WebUI editor will not
+        # coerce a list of objects into "[object Object]".
+        self.config["accounts"] = _dump_accounts_json(
+            [account.to_mapping() for account in accounts]
+        )
         return accounts
 
     def _build_child_platform_config(
@@ -223,6 +349,7 @@ class WeixinOCHubAdapter(Platform):
             ),
             "weixin_oc_token": account.token or "",
             "weixin_oc_account_id": account.account_id or "",
+            "weixin_oc_login_user_id": account.login_user_id or "",
             "weixin_oc_sync_buf": account.sync_buf,
             "weixin_oc_context_tokens": dict(account.context_tokens),
         }
@@ -250,6 +377,89 @@ class WeixinOCHubAdapter(Platform):
             self._run_account(child),
             name=f"weixin_oc_hub_{self.meta().id}_{child.account_key}",
         )
+
+    def _discard_new_registration_pending_locked(self, reason: str) -> None:
+        child = self._pending_child
+        if child is None or child.account_key in self._accounts:
+            return
+
+        child._shutdown_event.set()
+        child.is_pending = False
+        child._login_session = None
+        task = self._tasks.pop(child.account_key, None)
+        if task is not None and not task.done():
+            task.cancel()
+        logger.info(
+            "weixin_oc_hub(%s): discarded pending registration %s: %s",
+            self.meta().id,
+            child.account_key,
+            reason,
+        )
+        self._pending_child = None
+        self._pending_account_key = None
+
+    async def _finish_reconnect_if_ready(
+        self,
+        child: _WeixinOCHubAccountAdapter,
+    ) -> bool:
+        if child.is_pending:
+            return False
+        if child.account_key not in self._accounts:
+            return False
+        if self._pending_child is not child:
+            return False
+        if not child.token or not child.account_id:
+            return False
+
+        async with self._pending_lock:
+            if self._pending_child is not child:
+                return False
+            child._hub_reconnect_pending = False
+            child._last_inbound_error = ""
+            child._login_session = None
+            self._pending_child = None
+            self._pending_account_key = None
+            logger.info(
+                "weixin_oc_hub(%s): reconnect login restored: %s(account=%s)",
+                self.meta().id,
+                child.account_key,
+                child.account_id,
+            )
+            return True
+
+    async def handle_child_session_timeout(
+        self,
+        child: _WeixinOCHubAccountAdapter,
+        error_summary: str,
+    ) -> None:
+        if child.is_pending or child.account_key not in self._accounts:
+            return
+
+        first_timeout = bool(child.token)
+        child.token = None
+        child.config["weixin_oc_token"] = ""
+        child._sync_client_state()
+        child._login_session = None
+        child._last_inbound_error = error_summary
+        child._hub_reconnect_pending = True
+
+        async with self._pending_lock:
+            if self._pending_child is not None and self._pending_child is not child:
+                self._discard_new_registration_pending_locked(
+                    f"{child.account_key} needs reconnect"
+                )
+            if self._pending_child is None:
+                self._pending_child = child
+                self._pending_account_key = child.account_key
+                if first_timeout:
+                    logger.warning(
+                        "weixin_oc_hub(%s/%s): connection timed out; "
+                        "reuse this QR slot for reconnect",
+                        self.meta().id,
+                        child.account_key,
+                    )
+
+        await self.save_child_account_state(child)
 
     async def _start_qr_server(self) -> None:
         if not self._qr_server_enabled:
@@ -288,12 +498,50 @@ class WeixinOCHubAdapter(Platform):
         return child._login_session
 
     async def _handle_qr_status(self, _request: web.Request) -> web.Response:
+        if not self._is_qr_request_authorized(_request):
+            return self._unauthorized_qr_response()
         return web.json_response(self.get_stats().get("weixin_oc_hub", {}))
 
     async def _handle_qr_image(self, _request: web.Request) -> web.Response:
+        if not self._is_qr_request_authorized(_request):
+            return self._unauthorized_qr_response()
+
+        content = self.build_pending_qr_png()
+        if content is None:
+            return web.Response(status=404, text="No pending QR code")
+
+        return web.Response(
+            body=content,
+            content_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _is_qr_request_authorized(self, request: web.Request) -> bool:
+        token = self._qr_server_token
+        if not token:
+            return True
+        candidates = [
+            str(request.query.get("token", "")).strip(),
+            str(request.headers.get("X-Weixin-OC-Hub-Token", "")).strip(),
+        ]
+        authorization = str(request.headers.get("Authorization", "")).strip()
+        scheme, _separator, value = authorization.partition(" ")
+        if scheme.lower() == "bearer" and value:
+            candidates.append(value.strip())
+        return any(secrets.compare_digest(token, candidate) for candidate in candidates)
+
+    @staticmethod
+    def _unauthorized_qr_response() -> web.Response:
+        return web.Response(
+            status=401,
+            text="Unauthorized",
+            headers={"WWW-Authenticate": 'Bearer realm="weixin_oc_hub_qr"'},
+        )
+
+    def build_pending_qr_png(self) -> bytes | None:
         login_session = self._pending_login_session()
         if login_session is None or not login_session.qrcode_img_content:
-            return web.Response(status=404, text="No pending QR code")
+            return None
 
         qr = qrcode_lib.QRCode(border=1)
         qr.add_data(login_session.qrcode_img_content)
@@ -301,13 +549,20 @@ class WeixinOCHubAdapter(Platform):
         image = qr.make_image(fill_color="black", back_color="white")
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
-        return web.Response(
-            body=buffer.getvalue(),
-            content_type="image/png",
-            headers={"Cache-Control": "no-store"},
-        )
+        return buffer.getvalue()
+
+    def save_pending_qr_png(self, path: Path) -> bool:
+        content = self.build_pending_qr_png()
+        if content is None:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return True
 
     async def _handle_qr_page(self, _request: web.Request) -> web.Response:
+        if not self._is_qr_request_authorized(_request):
+            return self._unauthorized_qr_response()
+
         html = """<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -337,8 +592,18 @@ class WeixinOCHubAdapter(Platform):
     </section>
   </main>
   <script>
+    const token = new URLSearchParams(window.location.search).get('token') || '';
+    function withToken(path) {
+      if (!token) return path;
+      const joiner = path.includes('?') ? '&' : '?';
+      return `${path}${joiner}token=${encodeURIComponent(token)}`;
+    }
     async function refresh() {
-      const res = await fetch('/api/status', { cache: 'no-store' });
+      const res = await fetch(withToken('/api/status'), { cache: 'no-store' });
+      if (res.status === 401) {
+        document.getElementById('summary').textContent = '未授权，请提供访问 token。';
+        return;
+      }
       const data = await res.json();
       const pending = data.pending_login;
       const registered = data.registered_accounts || [];
@@ -348,8 +613,9 @@ class WeixinOCHubAdapter(Platform):
       const pendingText = document.getElementById('pending');
       if (pending && pending.qrcode_img_content) {
         qr.style.display = 'block';
-        qr.src = `/qrcode.png?t=${Date.now()}`;
-        pendingText.innerHTML = `等待扫码：<code>${pending.account_key}</code>，状态：<code>${pending.qr_status || 'wait'}</code>`;
+        qr.src = withToken(`/qrcode.png?t=${Date.now()}`);
+        const mode = pending.mode === 'reconnect' ? '等待重连' : '等待扫码';
+        pendingText.innerHTML = `${mode}：<code>${pending.account_key}</code>，状态：<code>${pending.qr_status || 'wait'}</code>`;
       } else {
         qr.style.display = 'none';
         pendingText.textContent = '当前没有等待扫码的二维码。';
@@ -402,7 +668,7 @@ class WeixinOCHubAdapter(Platform):
             self._pending_child = child
             self._start_child_task(child)
             logger.info(
-                "weixin_oc_hub(%s): pending login created: %s",
+                "weixin_oc_hub(%s): pending login slot ready: %s (not registered yet)",
                 self.meta().id,
                 child.account_key,
             )
@@ -442,6 +708,30 @@ class WeixinOCHubAdapter(Platform):
                 return registered_child
         return None
 
+    def _find_registered_account_by_login_user_id(
+        self,
+        login_user_id: str | None,
+    ) -> _WeixinOCHubAccountAdapter | None:
+        if not login_user_id:
+            return None
+
+        for registered_child in self._accounts.values():
+            if registered_child.login_user_id == login_user_id:
+                return registered_child
+        return None
+
+    def _find_single_disconnected_registered_account(
+        self,
+    ) -> _WeixinOCHubAccountAdapter | None:
+        if len(self._accounts) != 1:
+            return None
+        child = next(iter(self._accounts.values()))
+        if child.token:
+            return None
+        if not child._last_inbound_error and not child._hub_reconnect_pending:
+            return None
+        return child
+
     async def _reuse_registered_account_for_pending_login(
         self,
         pending_child: _WeixinOCHubAccountAdapter,
@@ -449,6 +739,7 @@ class WeixinOCHubAdapter(Platform):
     ) -> None:
         registered_child.token = pending_child.token
         registered_child.account_id = pending_child.account_id
+        registered_child.login_user_id = pending_child.login_user_id
         registered_child.base_url = pending_child.base_url
         registered_child._login_session = None
         registered_child._last_inbound_error = ""
@@ -480,6 +771,12 @@ class WeixinOCHubAdapter(Platform):
             registered_child = self._find_registered_account_by_account_id(
                 child.account_id
             )
+            if registered_child is None:
+                registered_child = self._find_registered_account_by_login_user_id(
+                    child.login_user_id
+                )
+            if registered_child is None:
+                registered_child = self._find_single_disconnected_registered_account()
             if registered_child is not None:
                 await self._reuse_registered_account_for_pending_login(
                     child,
@@ -489,40 +786,34 @@ class WeixinOCHubAdapter(Platform):
                     await self._ensure_pending_login()
                 return
 
+        reconnected = await self._finish_reconnect_if_ready(child)
         promoted = await self._promote_pending_if_ready(child)
         if child.is_pending:
             child._sync_client_state()
             child._context_tokens_dirty = False
             return
 
-        normalized_context_tokens = normalize_context_tokens(child._context_tokens)
-        updated = {
-            "key": child.account_key,
-            "display_name": child.account_display_name,
-            "enabled": True,
-            "bot_type": child.bot_type,
-            "token": child.token or "",
-            "account_id": child.account_id or "",
-            "base_url": child.base_url,
-            "sync_buf": child._sync_buf,
-            "context_tokens": normalized_context_tokens,
-        }
-
         async with self._state_lock:
-            raw_accounts = self.config.setdefault("accounts", [])
-            if not isinstance(raw_accounts, list):
-                raw_accounts = []
-                self.config["accounts"] = raw_accounts
+            raw_accounts = self._get_raw_accounts()
+            existing_account: dict[str, Any] | None = None
 
             for raw_account in raw_accounts:
                 if (
                     isinstance(raw_account, dict)
                     and raw_account.get("key") == child.account_key
                 ):
-                    raw_account.update(updated)
+                    existing_account = raw_account
                     break
+
+            updated = self._build_account_state_mapping(child, existing_account)
+
+            if existing_account is not None:
+                existing_account.update(updated)
             else:
                 raw_accounts.append(updated)
+
+            serialized_accounts = _dump_accounts_json(raw_accounts)
+            self.config["accounts"] = serialized_accounts
 
             for platform in astrbot_config.get("platform", []):
                 if not isinstance(platform, dict):
@@ -531,20 +822,65 @@ class WeixinOCHubAdapter(Platform):
                     continue
                 if platform.get("type") != self.config.get("type"):
                     continue
-                platform["accounts"] = raw_accounts
+                platform["accounts"] = serialized_accounts
                 break
 
-            child.config["weixin_oc_token"] = child.token or ""
-            child.config["weixin_oc_account_id"] = child.account_id or ""
-            child.config["weixin_oc_sync_buf"] = child._sync_buf
-            child.config["weixin_oc_base_url"] = child.base_url
-            child.config["weixin_oc_context_tokens"] = normalized_context_tokens
+            child.config["weixin_oc_token"] = updated["token"]
+            child.config["weixin_oc_account_id"] = updated["account_id"]
+            child.config["weixin_oc_login_user_id"] = updated["login_user_id"]
+            child.config["weixin_oc_sync_buf"] = updated["sync_buf"]
+            child.config["weixin_oc_base_url"] = updated["base_url"]
+            child.config["weixin_oc_context_tokens"] = updated["context_tokens"]
+            child.account_id = updated["account_id"] or None
+            child.login_user_id = updated["login_user_id"] or None
+            child.base_url = updated["base_url"]
+            child._sync_buf = updated["sync_buf"]
+            child._context_tokens = dict(updated["context_tokens"])
             child._sync_client_state()
             child._context_tokens_dirty = False
             astrbot_config.save_config()
 
-        if promoted and self._auto_qr_rotate_enabled:
+        if (promoted or reconnected) and self._auto_qr_rotate_enabled:
             await self._ensure_pending_login()
+
+    def _build_account_state_mapping(
+        self,
+        child: _WeixinOCHubAccountAdapter,
+        existing_account: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        existing_account = existing_account or {}
+        existing_context_tokens = normalize_context_tokens(
+            existing_account.get("context_tokens", {})
+        )
+        current_context_tokens = normalize_context_tokens(child._context_tokens)
+        context_tokens = {**existing_context_tokens, **current_context_tokens}
+
+        token = child.token or ""
+        if child._hub_reconnect_pending and not token:
+            token = str(existing_account.get("token") or "")
+
+        account_id = child.account_id or str(existing_account.get("account_id") or "")
+        login_user_id = child.login_user_id or str(
+            existing_account.get("login_user_id")
+            or existing_account.get("user_id")
+            or ""
+        )
+        sync_buf = child._sync_buf or str(existing_account.get("sync_buf") or "")
+        base_url = child.base_url or str(existing_account.get("base_url") or "")
+
+        return {
+            "key": child.account_key,
+            "display_name": child.account_display_name
+            or str(existing_account.get("display_name") or child.account_key),
+            "enabled": True,
+            "bot_type": child.bot_type or str(existing_account.get("bot_type") or "3"),
+            "token": token,
+            "account_id": account_id,
+            "login_user_id": login_user_id,
+            "base_url": base_url,
+            "sync_buf": sync_buf,
+            "context_tokens": context_tokens,
+        }
 
     def route_event(self, event: AstrMessageEvent) -> None:
         self.commit_event(event)
@@ -658,8 +994,10 @@ class WeixinOCHubAdapter(Platform):
                     "display_name": child.account_display_name,
                     "connected": bool(child.token),
                     "account_id": child.account_id,
+                    "login_user_id": child.login_user_id,
                     "base_url": child.base_url,
                     "task_running": bool(task and not task.done()),
+                    "reconnect_pending": bool(child._hub_reconnect_pending),
                     "sync_buf_len": len(child._sync_buf),
                     "last_error_summary": self._child_last_error_summary(child),
                 }
@@ -672,10 +1010,13 @@ class WeixinOCHubAdapter(Platform):
             return None
         login_session = child._login_session
         task = self._tasks.get(child.account_key)
+        mode = "reconnect" if child.account_key in self._accounts else "register"
         return {
+            "mode": mode,
             "account_key": child.account_key,
             "display_name": child.account_display_name,
             "task_running": bool(task and not task.done()),
+            "login_user_id": child.login_user_id,
             "qr_session_key": login_session.session_key if login_session else None,
             "qr_status": login_session.status if login_session else None,
             "qrcode": login_session.qrcode if login_session else None,
@@ -718,19 +1059,96 @@ class _WeixinOCHubAccountAdapter(WeixinOCAdapter):
         self.parent = parent
         self.account_key = account_config.key
         self.account_display_name = account_config.display_name
+        self.login_user_id = account_config.login_user_id
         self.is_pending = pending
+        self._hub_reconnect_pending = False
+        self._hub_last_getupdates_error = ""
+        self._hub_last_getupdates_error_logged_at = 0.0
         super().__init__(
             parent._build_child_platform_config(account_config),
             platform_settings,
             event_queue,
         )
         self.metadata = parent.meta()
+        self.login_user_id = (
+            self.login_user_id
+            or str(self.config.get("weixin_oc_login_user_id") or "").strip()
+            or None
+        )
 
     def meta(self) -> PlatformMetadata:
         return self.parent.meta()
 
     async def _save_account_state(self) -> None:
+        if self._login_session and self._login_session.user_id:
+            self.login_user_id = self._login_session.user_id
         await self.parent.save_child_account_state(self)
+
+    @staticmethod
+    def _is_session_timeout_payload(data: dict[str, Any]) -> bool:
+        try:
+            errcode = int(data.get("errcode") or 0)
+        except (TypeError, ValueError):
+            errcode = 0
+        errmsg = str(data.get("errmsg") or "").lower()
+        return errcode == -14 or "session timeout" in errmsg
+
+    def _should_log_getupdates_error(self, error_summary: str) -> bool:
+        now = time.time()
+        if error_summary != self._hub_last_getupdates_error:
+            self._hub_last_getupdates_error = error_summary
+            self._hub_last_getupdates_error_logged_at = now
+            return True
+        if now - self._hub_last_getupdates_error_logged_at >= 60:
+            self._hub_last_getupdates_error_logged_at = now
+            return True
+        return False
+
+    async def _poll_inbound_updates(self) -> None:
+        data = await self.client.request_json(
+            "POST",
+            "ilink/bot/getupdates",
+            payload={
+                "base_info": {
+                    "channel_version": "astrbot",
+                },
+                "get_updates_buf": self._sync_buf,
+            },
+            token_required=True,
+            timeout_ms=self.long_poll_timeout_ms,
+        )
+        if not self._is_successful_api_payload(data):
+            self._last_inbound_error = self._format_api_error(data)
+            if self._is_session_timeout_payload(data):
+                await self.parent.handle_child_session_timeout(
+                    self,
+                    self._last_inbound_error,
+                )
+                return
+            if self._should_log_getupdates_error(self._last_inbound_error):
+                logger.warning(
+                    "weixin_oc_hub(%s/%s): getupdates error: %s",
+                    self.meta().id,
+                    self.account_key,
+                    self._last_inbound_error,
+                )
+            await asyncio.sleep(5)
+            return
+
+        self._hub_last_getupdates_error = ""
+        should_save_state = self._context_tokens_dirty
+        if data.get("get_updates_buf"):
+            self._sync_buf = str(data.get("get_updates_buf"))
+            should_save_state = True
+
+        for msg in data.get("msgs", []) if isinstance(data.get("msgs"), list) else []:
+            if self._shutdown_event.is_set():
+                return
+            if not isinstance(msg, dict):
+                continue
+            await self._handle_inbound_message(msg)
+        if should_save_state:
+            await self._save_account_state()
 
     async def _start_login_session(self) -> OpenClawLoginSession:
         data = await self.client.request_json(

@@ -15,6 +15,7 @@ class HubAccountConfig:
     bot_type: str = "3"
     token: str | None = None
     account_id: str | None = None
+    login_user_id: str | None = None
     base_url: str | None = None
     sync_buf: str = ""
     context_tokens: dict[str, str] = field(default_factory=dict)
@@ -47,6 +48,9 @@ class HubAccountConfig:
             bot_type=str(raw.get("bot_type") or default_bot_type or "3"),
             token=normalize_optional_str(raw.get("token")),
             account_id=normalize_optional_str(raw.get("account_id")),
+            login_user_id=normalize_optional_str(
+                raw.get("login_user_id") or raw.get("user_id")
+            ),
             base_url=(
                 normalize_optional_str(raw.get("base_url"))
                 or default_base_url.rstrip("/")
@@ -63,6 +67,7 @@ class HubAccountConfig:
             "bot_type": self.bot_type,
             "token": self.token or "",
             "account_id": self.account_id or "",
+            "login_user_id": self.login_user_id or "",
             "base_url": self.base_url or "",
             "sync_buf": self.sync_buf,
             "context_tokens": dict(self.context_tokens),
