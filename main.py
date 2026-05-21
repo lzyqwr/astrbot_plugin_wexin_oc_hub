@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
@@ -46,10 +49,94 @@ class WeixinOCHubPlugin(Star):
     @staticmethod
     async def _cleanup_later(path: Path, delay_seconds: float) -> None:
         await asyncio.sleep(delay_seconds)
-        try:
+        with suppress(Exception):
             path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _extract_onebot_message_id(response: Any) -> int | str | None:
+        if isinstance(response, int | str) and response not in ("",):
+            return response
+        if not isinstance(response, dict):
+            return None
+
+        candidates = [
+            response.get("message_id"),
+            response.get("msg_id"),
+        ]
+        data = response.get("data")
+        if isinstance(data, dict):
+            candidates.extend([data.get("message_id"), data.get("msg_id")])
+
+        for candidate in candidates:
+            if candidate not in (None, ""):
+                return candidate
+        return None
+
+    @staticmethod
+    async def _recall_qq_message_later(
+        bot: Any,
+        message_id: int | str,
+        path: Path,
+        delay_seconds: float,
+    ) -> None:
+        await asyncio.sleep(delay_seconds)
+        with suppress(Exception):
+            await bot.call_action("delete_msg", message_id=int(message_id))
+        with suppress(Exception):
+            path.unlink(missing_ok=True)
+
+    async def _send_qq_qr_with_recall(
+        self,
+        event: AstrMessageEvent,
+        path: Path,
+        delay_seconds: float,
+    ) -> bool:
+        bot = getattr(event, "bot", None)
+        if bot is None:
+            return False
+
+        image_payload = [
+            {
+                "type": "image",
+                "data": {
+                    "file": f"base64://{base64.b64encode(path.read_bytes()).decode()}",
+                },
+            },
+        ]
+
+        group_id = str(event.get_group_id() or "").strip()
+        sender_id = str(event.get_sender_id() or "").strip()
+        response: Any = None
+        try:
+            if group_id.isdigit():
+                response = await bot.send_group_msg(
+                    group_id=int(group_id),
+                    message=image_payload,
+                )
+            elif sender_id.isdigit():
+                response = await bot.send_private_msg(
+                    user_id=int(sender_id),
+                    message=image_payload,
+                )
+            else:
+                raw_event = getattr(event.message_obj, "raw_message", None)
+                response = await bot.send(event=raw_event, message=image_payload)
         except Exception:
-            pass
+            return False
+
+        message_id = self._extract_onebot_message_id(response)
+        if message_id is None:
+            asyncio.create_task(self._cleanup_later(path, delay_seconds))
+        else:
+            asyncio.create_task(
+                self._recall_qq_message_later(
+                    bot,
+                    message_id,
+                    path,
+                    delay_seconds,
+                )
+            )
+        return True
 
     @staticmethod
     def _qr_command_temp_path() -> Path:
@@ -72,6 +159,12 @@ class WeixinOCHubPlugin(Star):
         path = self._qr_command_temp_path()
         if not adapter.save_pending_qr_png(path):
             result = event.plain_result("当前没有可用的登录二维码，请稍后再试。")
+            result.stop_event()
+            yield result
+            return
+
+        if await self._send_qq_qr_with_recall(event, path, 20):
+            result = event.make_result()
             result.stop_event()
             yield result
             return
